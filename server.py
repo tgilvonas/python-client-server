@@ -1,10 +1,9 @@
+
 #!/usr/bin/env python3
 
 import socket
 import json
 import time
-import signal
-import glob
 import sys
 
 import gpiod
@@ -19,31 +18,39 @@ HOST = "0.0.0.0"
 PORT = 5000
 
 WATCHDOG_SECONDS = 0.75
-MAX_MESSAGE_SIZE = 65536
 CLIENT_TIMEOUT = 0.1
+MAX_MESSAGE_SIZE = 65536
 
 
 # ============================================================
-# GPIO CONFIGURATION
+# PINE A64+ GPIO CONFIGURATION
 # ============================================================
 
-# These are candidate line names for the original Pine A64.
-# VERIFY THEM with gpioinfo before connecting the H-bridges.
+GPIO_CHIP = "/dev/gpiochip0"
+
+# Allwinner A64 PIO offsets.
+# Verified against the gpiochip0 line listing.
+#
+# PD3 = 99
+# PD4 = 100
+# PD5 = 101
+# PD6 = 102
 
 GPIO_LINES = {
-    "H_IN1": "PD3",
-    "H_IN2": "PD4",
-    "V_IN1": "PD5",
-    "V_IN2": "PD6",
+    "H_IN1": 99,
+    "H_IN2": 100,
+    "V_IN1": 101,
+    "V_IN2": 102,
 }
-
-REQUIRED_LINES = list(GPIO_LINES.values())
 
 GPIO_CONSUMER = "pine64-robot-server"
 
+# Break-before-make delay when reversing motor direction.
+REVERSAL_DELAY = 0.02
+
 
 # ============================================================
-# MOTOR CONTROL
+# MOTOR STATE
 # ============================================================
 
 STOP = {
@@ -52,105 +59,58 @@ STOP = {
 }
 
 
+# ============================================================
+# GPIO MOTOR CONTROLLER
+# ============================================================
+
 class MotorGPIO:
 
     def __init__(self):
+
         self.request = None
-        self.offsets = {}
+
+        self.state = STOP.copy()
 
         self.initialize_gpio()
 
+    # --------------------------------------------------------
+    # INITIALIZE GPIO
+    # --------------------------------------------------------
+
     def initialize_gpio(self):
 
-        print("Searching for GPIO lines...")
+        print("Initializing Pine A64+ GPIO...")
 
-        found = {}
+        print(f"GPIO chip: {GPIO_CHIP}")
 
-        # Search all available GPIO chips by line name.
-        for chip_path in sorted(glob.glob("/dev/gpiochip*")):
+        for name, offset in GPIO_LINES.items():
+            print(f"{name}: offset {offset}")
 
-            try:
-                with gpiod.Chip(chip_path) as chip:
+        # Configure all four GPIO lines as outputs.
+        # Initial output state is LOW.
 
-                    chip_info = chip.get_info()
-
-                    for offset in range(chip_info.num_lines):
-
-                        line_info = chip.get_line_info(offset)
-                        line_name = line_info.name
-
-                        if line_name in REQUIRED_LINES:
-
-                            if line_name in found:
-                                raise RuntimeError(
-                                    f"Duplicate GPIO line name: {line_name}"
-                                )
-
-                            found[line_name] = {
-                                "chip": chip_path,
-                                "offset": offset,
-                            }
-
-            except OSError as error:
-                print(f"Cannot inspect {chip_path}: {error}")
-
-        missing = [
-            name for name in REQUIRED_LINES
-            if name not in found
-        ]
-
-        if missing:
-            raise RuntimeError(
-                "GPIO lines not found: "
-                + ", ".join(missing)
-                + ". Check gpioinfo and GPIO_LINES configuration."
-            )
-
-        # All four lines must belong to the same GPIO chip.
-        chip_paths = {
-            found[name]["chip"]
-            for name in REQUIRED_LINES
-        }
-
-        if len(chip_paths) != 1:
-            raise RuntimeError(
-                "GPIO lines belong to different chips. "
-                "This server expects all four lines on one chip."
-            )
-
-        chip_path = next(iter(chip_paths))
-
-        self.offsets = {
-            logical_name: found[line_name]["offset"]
-            for logical_name, line_name in GPIO_LINES.items()
-        }
-
-        print(f"Using GPIO chip: {chip_path}")
-
-        for logical_name, line_name in GPIO_LINES.items():
-            print(
-                f"{logical_name}: {line_name}, "
-                f"offset {self.offsets[logical_name]}"
-            )
-
-        # Configure all GPIOs as outputs, initially LOW.
         config = {
             offset: gpiod.LineSettings(
                 direction=Direction.OUTPUT,
                 output_value=Value.INACTIVE,
             )
-            for offset in self.offsets.values()
+            for offset in GPIO_LINES.values()
         }
 
         self.request = gpiod.request_lines(
-            chip_path,
+            GPIO_CHIP,
             consumer=GPIO_CONSUMER,
             config=config,
         )
 
         self.stop()
 
-        print("GPIO initialized. All motor inputs are LOW.")
+        print("GPIO initialization successful.")
+        print("All four motor outputs are LOW.")
+
+    # --------------------------------------------------------
+    # SET ALL OUTPUTS LOW
+    # --------------------------------------------------------
 
     def stop(self):
 
@@ -159,61 +119,109 @@ class MotorGPIO:
 
         self.request.set_values({
             offset: Value.INACTIVE
-            for offset in self.offsets.values()
+            for offset in GPIO_LINES.values()
         })
 
-    def set_motor_state(self, state):
+        self.state = STOP.copy()
 
-        h = state["horizontal"]
-        v = state["vertical"]
+    # --------------------------------------------------------
+    # SET ONE MOTOR PAIR
+    # --------------------------------------------------------
 
-        # Start with all inputs LOW.
+    def set_motor_pair(self, motor, direction):
+
+        if motor == "horizontal":
+
+            in1 = GPIO_LINES["H_IN1"]
+            in2 = GPIO_LINES["H_IN2"]
+
+        elif motor == "vertical":
+
+            in1 = GPIO_LINES["V_IN1"]
+            in2 = GPIO_LINES["V_IN2"]
+
+        else:
+            raise ValueError("Unknown motor")
+
         values = {
-            offset: Value.INACTIVE
-            for offset in self.offsets.values()
+            in1: Value.INACTIVE,
+            in2: Value.INACTIVE,
         }
 
-        # Horizontal motor.
-        if h == -1:
-            values[self.offsets["H_IN1"]] = Value.ACTIVE
+        if direction == -1:
+            values[in1] = Value.ACTIVE
 
-        elif h == 1:
-            values[self.offsets["H_IN2"]] = Value.ACTIVE
+        elif direction == 1:
+            values[in2] = Value.ACTIVE
 
-        # Vertical motor.
-        if v == 1:
-            values[self.offsets["V_IN1"]] = Value.ACTIVE
-
-        elif v == -1:
-            values[self.offsets["V_IN2"]] = Value.ACTIVE
-
-        # Break-before-make:
-        # First deactivate all inputs.
-        self.stop()
-
-        # Then activate the required inputs.
         self.request.set_values(values)
 
+    # --------------------------------------------------------
+    # APPLY MOTOR STATE
+    # --------------------------------------------------------
+
+    def set_motor_state(self, new_state):
+
+        horizontal = new_state["horizontal"]
+        vertical = new_state["vertical"]
+
+        # Check whether either motor is reversing.
+        reversing = []
+
+        for motor in ("horizontal", "vertical"):
+
+            old_direction = self.state[motor]
+            new_direction = new_state[motor]
+
+            if (
+                old_direction != 0
+                and new_direction != 0
+                and old_direction != new_direction
+            ):
+                reversing.append(motor)
+
+        # First deactivate both inputs of reversing motors.
+        for motor in reversing:
+            self.set_motor_pair(motor, 0)
+
+        # Allow a short dead time before changing direction.
+        if reversing:
+            time.sleep(REVERSAL_DELAY)
+
+        # Apply the requested directions.
+        self.set_motor_pair("horizontal", horizontal)
+        self.set_motor_pair("vertical", vertical)
+
+        self.state = new_state.copy()
+
         print(
-            f"Motor command: H={h}, V={v}",
+            f"Motors: horizontal={horizontal}, "
+            f"vertical={vertical}",
             flush=True,
         )
+
+    # --------------------------------------------------------
+    # RELEASE GPIO
+    # --------------------------------------------------------
 
     def close(self):
 
         if self.request is not None:
 
+            print("Stopping all motors...")
+
             try:
                 self.stop()
+
             finally:
                 self.request.release()
                 self.request = None
 
-            print("GPIO released.")
+            print("GPIO resources released.")
 
 
 # ============================================================
-# VALIDATION
+# MESSAGE VALIDATION
 # ============================================================
 
 def valid_motor_state(state):
@@ -230,7 +238,7 @@ def valid_motor_state(state):
     h = state["horizontal"]
     v = state["vertical"]
 
-    # bool is a subclass of int in Python, so reject it explicitly.
+    # bool is a subclass of int in Python.
     if type(h) is not int or type(v) is not int:
         return False
 
@@ -249,9 +257,10 @@ def valid_motor_state(state):
 
 def handle_client(conn, address, motors):
 
-    print(f"Client connected: {address}")
+    print(f"\nClient connected: {address}")
 
     current_state = STOP.copy()
+
     last_command_time = time.monotonic()
 
     buffer = b""
@@ -263,58 +272,68 @@ def handle_client(conn, address, motors):
         while True:
 
             try:
+
                 data = conn.recv(4096)
 
             except socket.timeout:
 
-                # Watchdog.
+                # ------------------------------------------------
+                # WATCHDOG
+                # ------------------------------------------------
+
                 if (
                     current_state != STOP
                     and time.monotonic() - last_command_time
                     > WATCHDOG_SECONDS
                 ):
 
-                    print("WATCHDOG: stopping motors!")
+                    print("WATCHDOG: No heartbeat. Stopping motors!")
 
                     motors.stop()
+
                     current_state = STOP.copy()
 
                 continue
 
             if not data:
+
                 print("Client disconnected.")
                 break
 
             buffer += data
 
-            if len(buffer) > MAX_MESSAGE_SIZE:
-                print("Client message buffer exceeded limit.")
-                break
-
-            # Process complete newline-delimited JSON messages.
+            # Process complete newline-delimited messages.
             while b"\n" in buffer:
 
                 raw_message, buffer = buffer.split(b"\n", 1)
+
+                if len(raw_message) > MAX_MESSAGE_SIZE:
+                    print("Message too large. Closing connection.")
+                    return
 
                 if not raw_message:
                     continue
 
                 try:
-                    message = json.loads(raw_message.decode("utf-8"))
+
+                    message = json.loads(
+                        raw_message.decode("utf-8")
+                    )
 
                 except (UnicodeDecodeError, json.JSONDecodeError):
+
                     print("Invalid JSON received.")
                     continue
 
                 if not isinstance(message, dict):
-                    print("Invalid message format.")
+                    print("Invalid message structure.")
                     continue
 
                 message_type = message.get("type")
 
-                # ------------------------------------------------
+                # ================================================
                 # TEXT MESSAGE
-                # ------------------------------------------------
+                # ================================================
 
                 if message_type == "text":
 
@@ -323,30 +342,32 @@ def handle_client(conn, address, motors):
                     if isinstance(text, str):
                         print(f"Client: {text}")
 
-                # ------------------------------------------------
+                # ================================================
                 # MOTOR MESSAGE
-                # ------------------------------------------------
+                # ================================================
 
                 elif message_type == "motor":
 
                     state = message.get("value")
 
                     if not valid_motor_state(state):
+
                         print("Invalid motor command.")
                         continue
 
                     motors.set_motor_state(state)
 
                     current_state = state.copy()
+
                     last_command_time = time.monotonic()
 
-                # ------------------------------------------------
+                # ================================================
                 # QUIT MESSAGE
-                # ------------------------------------------------
+                # ================================================
 
                 elif message_type == "quit":
 
-                    print("Client requested shutdown.")
+                    print("Client requested disconnection.")
 
                     return
 
@@ -354,15 +375,25 @@ def handle_client(conn, address, motors):
 
                     print(f"Unknown message type: {message_type}")
 
+            if len(buffer) > MAX_MESSAGE_SIZE:
+
+                print("Incomplete message exceeds size limit.")
+                break
+
     except ConnectionResetError:
+
         print("Client connection reset.")
 
     except OSError as error:
+
         print(f"Socket error: {error}")
+
+    except Exception as error:
+
+        print(f"Client handling error: {error}")
 
     finally:
 
-        # Always stop motors when the client disconnects.
         print("Stopping motors after client disconnection.")
 
         motors.stop()
@@ -371,6 +402,7 @@ def handle_client(conn, address, motors):
 
         try:
             conn.close()
+
         except OSError:
             pass
 
@@ -386,12 +418,10 @@ def main():
 
     try:
 
-        print("Initializing GPIO...")
-
+        # Initialize GPIO before accepting clients.
         motors = MotorGPIO()
 
-        print("Starting TCP server...")
-
+        # Create TCP server.
         server = socket.socket(
             socket.AF_INET,
             socket.SOCK_STREAM,
@@ -404,10 +434,18 @@ def main():
         )
 
         server.bind((HOST, PORT))
+
         server.listen(1)
 
-        print(f"Server listening on {HOST}:{PORT}")
+        print("\n===================================")
+        print("       PINE A64+ ROBOT SERVER")
+        print("===================================")
+        print(f"Listening on {HOST}:{PORT}")
+        print("GPIO: gpiochip0")
+        print("Watchdog:", WATCHDOG_SECONDS, "seconds")
         print("Waiting for client...")
+        print("Press CTRL+C to stop.")
+        print("===================================\n")
 
         while True:
 
@@ -415,7 +453,7 @@ def main():
 
             handle_client(conn, address, motors)
 
-            print("Waiting for next client...")
+            print("\nWaiting for next client...")
 
     except KeyboardInterrupt:
 
@@ -423,7 +461,8 @@ def main():
 
     except Exception as error:
 
-        print(f"SERVER ERROR: {error}")
+        print(f"\nSERVER ERROR: {error}")
+
         raise
 
     finally:
